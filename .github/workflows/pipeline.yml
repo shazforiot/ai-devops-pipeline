@@ -1,0 +1,184 @@
+# The whole pipeline in one file:
+#   pull request  ->  test -> build + scan -> AI review comment
+#   merge to main ->  test -> build + scan -> push image -> update k8s/app/deployment.yaml (Argo CD deploys it)
+#
+# Pick the AI in your fork: Settings -> Secrets and variables -> Actions -> Variables
+#   AI_PROVIDER = ollama (default, free, no key) | claude (secret ANTHROPIC_API_KEY) | codex (secret OPENAI_API_KEY)
+#   AI_MODEL    = optional model name (ollama default: qwen2.5-coder:3b)
+name: pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths: ["app/**", "Dockerfile", ".github/workflows/**"]   # k8s/ changes are deployed by Argo CD, not CI
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: ai-devops-pipeline
+
+jobs:
+  # ── 1. TEST ─────────────────────────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.unit.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Unit tests
+        id: unit
+        run: |
+          python -m unittest discover -s app -v 2>&1 | tee test.log
+          echo "result=$(tail -n 1 test.log) ($(grep -c ' ... ok' test.log) passed)" >> "$GITHUB_OUTPUT"
+
+  # ── 2. BUILD + SECURITY SCAN (+ PUSH on main) ───────────────────────────────
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write                  # push to ghcr.io (main only)
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Image name and tag
+        id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"                 # ghcr.io needs lowercase
+          echo "image=ghcr.io/${owner}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}
+          build-args: APP_VERSION=${{ steps.vars.outputs.tag }}
+      - name: Security scan (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25   # v0.36.0, pinned by commit
+        with:
+          image-ref: ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          output: trivy.txt
+          exit-code: "0"               # report only; set "1" to block on findings
+      - name: Scan summary
+        run: |
+          { echo '### Security scan'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trivy
+          path: trivy.txt
+      - name: Push image (main only)
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
+          docker tag "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}" "${{ steps.vars.outputs.image }}:latest"
+          docker push "${{ steps.vars.outputs.image }}:latest"
+
+  # ── 3. AI REVIEW (pull requests only) ───────────────────────────────────────
+  ai-review:
+    if: github.event_name == 'pull_request'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write             # post the review comment
+    env:
+      AI_PROVIDER: ${{ vars.AI_PROVIDER || 'ollama' }}
+      AI_MODEL: ${{ vars.AI_MODEL }}
+      BASE_REF: ${{ github.base_ref }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      TEST_RESULT: ${{ needs.test.outputs.result }}
+      SCAN_FILE: trivy.txt
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0               # the review needs the diff against main
+      - uses: actions/download-artifact@v8
+        with:
+          name: trivy
+      - name: Build the review prompt
+        run: python3 ai/review.py prompt > review_prompt.md
+
+      # 3a. Ollama: a small local model on the CI runner (free, no API key)
+      - name: Review with Ollama
+        if: env.AI_PROVIDER == 'ollama'
+        env:
+          AI_MODEL: ${{ vars.AI_MODEL || 'qwen2.5-coder:3b' }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (ollama serve > ollama.log 2>&1 &) ; sleep 5
+          ollama pull "$AI_MODEL"
+          python3 ai/review.py run < review_prompt.md > review.md
+
+      # 3b. Claude API (repository secret ANTHROPIC_API_KEY)
+      - name: Review with Claude
+        if: env.AI_PROVIDER == 'claude'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python3 ai/review.py run < review_prompt.md > review.md
+
+      # 3c. Codex (official OpenAI action, repository secret OPENAI_API_KEY)
+      - name: Codex prompt
+        if: env.AI_PROVIDER == 'codex'
+        run: |
+          { python3 ai/review.py system; echo; echo "Do not run commands or edit files. Review this input:"; echo; cat review_prompt.md; } > codex_prompt.md
+      - name: Review with Codex
+        id: codex
+        if: env.AI_PROVIDER == 'codex'
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt-file: codex_prompt.md
+          model: ${{ vars.AI_MODEL }}
+          safety-strategy: read-only
+      - name: Wrap the Codex answer
+        if: env.AI_PROVIDER == 'codex'
+        env:
+          CODEX_ANSWER: ${{ steps.codex.outputs.final-message }}
+        run: printf '%s' "$CODEX_ANSWER" | python3 ai/review.py wrap "codex · ${AI_MODEL:-default model}" > review.md
+
+      - name: Post the review on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file review.md
+
+  # ── 4. DEPLOY (main only): change the image tag in Git, Argo CD does the rest ─
+  deploy:
+    # (the original shazforiot repo never deploys, so every fork starts with image: shop-api:local)
+    if: github.event_name != 'pull_request' && github.repository != 'shazforiot/ai-devops-pipeline'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write                  # commit the new image tag
+    steps:
+      - uses: actions/checkout@v7
+      - name: Point the deployment at the new image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}:${{ needs.build.outputs.tag }}"
+          sed -i -E "s#^( *image:).*#\1 ${image}#" k8s/app/deployment.yaml
+          git diff --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "deploy: ${{ needs.build.outputs.tag }}" || { echo "already deployed"; exit 0; }
+          git pull --rebase origin main
+          git push origin HEAD:main

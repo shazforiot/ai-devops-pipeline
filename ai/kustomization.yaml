@@ -1,0 +1,12 @@
+# Argo CD app "ai-doctor" deploys this folder: Ollama + the AI doctor.
+# The Python files are packed into a ConfigMap, so the doctor needs no image build.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - k8s/ollama.yaml
+  - k8s/doctor.yaml
+configMapGenerator:
+  - name: ai-doctor-code
+    files:
+      - llm.py
+      - doctor.py

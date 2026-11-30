@@ -1,0 +1,22 @@
+# Two small Argo CD settings for a local demo:
+#  - serve the UI over plain http (no certificate warning on localhost)
+#  - check Git every 60 s instead of every 3 minutes
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cmd-params-cm
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: argocd
+data:
+  server.insecure: "true"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: argocd
+data:
+  timeout.reconciliation: 60s

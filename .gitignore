@@ -1,0 +1,7 @@
+# secrets and local settings: never commit these
+.env
+*.bak
+__pycache__/
+review*.md
+codex_prompt.md
+trivy.txt

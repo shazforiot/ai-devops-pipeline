@@ -1,0 +1,12 @@
+# Open the Argo CD web UI on http://localhost:9080 (k3d maps it to node port 30090).
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      nodePort: 30090
+    - name: https
+      port: 443
+      targetPort: 8080
+      nodePort: 30091

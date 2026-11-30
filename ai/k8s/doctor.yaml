@@ -1,0 +1,77 @@
+# The AI doctor: a Python loop (ai/doctor.py) with READ-ONLY access to the shop namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-doctor
+  namespace: ai
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-doctor-read
+  namespace: shop                    # it can only look at the app, nothing else
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-doctor-read
+  namespace: shop
+subjects:
+  - kind: ServiceAccount
+    name: ai-doctor
+    namespace: ai
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ai-doctor-read
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-doctor
+  namespace: ai
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-doctor
+  template:
+    metadata:
+      labels:
+        app: ai-doctor
+    spec:
+      serviceAccountName: ai-doctor
+      containers:
+        - name: doctor
+          image: python:3.13-alpine
+          command: ["python", "-u", "/code/doctor.py"]
+          env:
+            - name: WATCH_NAMESPACE
+              value: shop
+            - name: OLLAMA_URL
+              value: http://ollama.ai:11434
+          envFrom:
+            - secretRef:
+                name: ai-settings      # created by scripts/start from your .env (provider, model, keys, Discord)
+                optional: true
+          volumeMounts:
+            - name: code
+              mountPath: /code
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsUser: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: code
+          configMap:
+            name: ai-doctor-code
